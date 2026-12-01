@@ -9,8 +9,8 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Download rmz
-      if: inputs.reclaim_space == 'true'
+    - name: Reclaim space on Linux
+      if: runner.os == 'Linux' && inputs.reclaim_space == 'true'
       shell: bash
       run: |
         ARCH=$(uname -m)
@@ -23,70 +23,172 @@ runs:
           exit 1
         fi
 
-        OS=$(uname -s)
-        if [[ "$OS" == "Linux" ]]; then
-          URL_OS="unknown-linux-gnu"
-        elif [[ "$OS" == "Darwin" ]]; then
-          URL_OS="apple-darwin"
-        else
-          echo "Unsupported OS: $OS"
-          exit 1
-        fi
-
-        DOWNLOAD_URL="https://github.com/SUPERCILEX/fuc/releases/download/3.2.1/${URL_ARCH}-${URL_OS}-rmz"
-        curl -L -o /tmp/rmz "$DOWNLOAD_URL"
+        DOWNLOAD_URL="https://github.com/SUPERCILEX/fuc/releases/download/3.2.1/${URL_ARCH}-unknown-linux-gnu-rmz"
+        curl -fsSL --retry 5 --retry-all-errors -o /tmp/rmz "$DOWNLOAD_URL"
         chmod +x /tmp/rmz
         /tmp/rmz --version
-    - name: Reclaim space on Linux
-      if: runner.os == 'Linux' && inputs.reclaim_space == 'true'
-      shell: bash
-      run: |
-        free_space=$(df -m --output=avail /mnt | tail -n 1 | tr -d ' ')
-        echo "Initial free space of /mnt: ${free_space} MiB"
-        loop_dev=$(sudo losetup --find)
-        loop_num=${loop_dev##*/loop}
-        mnt_safe_haven=1024
 
-        if sudo fallocate -l $((free_space - mnt_safe_haven))M "/mnt/disk${loop_num}.img"; then
-          sudo losetup ${loop_dev} "/mnt/disk${loop_num}.img"
+        if ! command -v mkfs.btrfs >/dev/null 2>&1; then
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends btrfs-progs
         fi
 
-        # Create filesystem
-        sudo mkfs.btrfs -L nix -d raid0 -m raid0 --nodiscard "${loop_dev}"
-        sudo btrfs device scan
+        mnt_safe_haven=1024
+        mnt_free=0
+        if mountpoint -q /mnt; then
+          mnt_free=$(df -m --output=avail /mnt | tail -n 1 | tr -d ' ')
+        fi
+
+        if [ "$mnt_free" -gt $((mnt_safe_haven + 1024)) ]; then
+          initial_img="/mnt/nix.img"
+          initial_size=$((mnt_free - mnt_safe_haven))
+        else
+          root_free=$(df -m --output=avail / | tail -n 1 | tr -d ' ')
+          root_safe_haven=2048
+          initial_img="/nix.img"
+          max_avail=$((root_free - root_safe_haven))
+          if [ "$max_avail" -le 0 ]; then
+            echo "Insufficient disk space (${max_avail} MiB available after reserve)"
+            exit 1
+          fi
+          initial_size=$(( max_avail > 10240 ? 10240 : max_avail ))
+        fi
+
+        echo "Creating initial /nix image ${initial_img} (${initial_size} MiB)"
+        sudo fallocate -l "${initial_size}M" "$initial_img"
+        loop_dev=$(sudo losetup --find --show "$initial_img")
+
+        sudo mkfs.btrfs -L nix -d single -m single --nodiscard "$loop_dev"
         sudo btrfs filesystem show
 
-        # Mount filesystem
         sudo mkdir -p /nix
         sudo mount LABEL=nix /nix -o noatime,nobarrier,nodiscard,compress=zstd:1,space_cache=v2,commit=120
         sudo df -h
 
-        # Create a tmp directory within /nix for Nix builds and set TMPDIR
         TMPNIX=/nix/_temp
-        sudo mkdir -p $TMPNIX
-        sudo chmod 1777 $TMPNIX
-        echo "TMPDIR=$TMPNIX" >> $GITHUB_ENV
+        sudo mkdir -p "$TMPNIX"
+        sudo chmod 1777 "$TMPNIX"
+        echo "TMPDIR=$TMPNIX" >> "$GITHUB_ENV"
         echo "TMPDIR set to $TMPNIX to use space on the /nix volume for builds."
 
         sudo chown -R "$(id --user)":"$(id --group)" /nix
         echo "Granting user ownership of /nix"
 
-        # Create a directory to store expansion state
-        mkdir -p "${HOME}/.expansion"
-        echo "Initial volume created"
-
         cat > /tmp/expand_nix_volume.sh << 'EOF'
         #!/usr/bin/env bash
         set -e
-
+        export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
         echo "Space expansion started. /nix will grow as space becomes available."
 
-        for CRUFT in $(docker image ls --format '{{.ID}}'); do
-          docker rmi --force "${CRUFT}" || true
-        done
-        docker system prune --all --force
+        add_expansion_disk() {
+          local root_safe_haven=2048
+          local free_space
+          free_space=$(df -m --output=avail / | tail -n 1 | tr -d ' ')
+          echo "Free space of /: ${free_space} MiB"
+          if [ "$free_space" -le $((root_safe_haven + 2048)) ]; then
+            return 0
+          fi
+          local disk_size=$((free_space - root_safe_haven))
+          local expand_img
+          expand_img=$(sudo mktemp /nix-expand.XXXXXX.img)
+          echo "Creating expansion disk ${expand_img} (${disk_size} MiB)"
+          sudo fallocate -l "${disk_size}M" "$expand_img"
+          local loop_dev
+          loop_dev=$(sudo losetup --find --show "$expand_img")
+          sudo btrfs device add --nodiscard "$loop_dev" /nix
+          echo "Added expansion disk '${expand_img}' (${loop_dev}, ${disk_size} MiB) to /nix pool"
+          sudo btrfs filesystem show
+        }
 
-        if [ "$(lsb_release -is)" != "Ubuntu" ]; then
+        active_paths() {
+          for pid in $(sudo pgrep -f 'Runner|waagent|hv_kvp|amazon-ssm|google_guest' 2>/dev/null || true); do
+            sudo readlink -f "/proc/$pid/exe" "/proc/$pid/cwd" 2>/dev/null || true
+            sudo awk '$6 ~ /^\// {print $6}' "/proc/$pid/maps" 2>/dev/null || true
+          done | sort -u
+        }
+
+        in_use_by_proc() {
+          local dir="$1"
+          local active="$2"
+          local real_dir
+          real_dir=$(realpath "$dir" 2>/dev/null || echo "$dir")
+          [ -n "$active" ] && { grep -qF "${dir}/" <<< "$active" || grep -qF "${real_dir}/" <<< "$active"; }
+        }
+
+        unowned_dirs() {
+          local active
+          active=$(active_paths)
+          local candidates=()
+          local queries=()
+          for p in "$@"; do
+            case "$p" in
+              /var/lib/apt|/var/lib/dpkg|/var/lib/systemd|/var/lib/dbus|/var/lib/pam|/var/lib/sudo|/var/lib/ucf|/var/lib/polkit*|/var/lib/cloud|/var/lib/waagent|/usr/lib/modules|/usr/lib/firmware|/usr/lib/systemd|/usr/lib/udev|/usr/lib/locale|/usr/lib/*-linux-*|/usr/lib/ssl|/usr/lib/gcc*|/usr/share/keyrings)
+                continue ;;
+            esac
+            if [ -d "$p" ] && [ ! -L "$p" ] && ! in_use_by_proc "$p" "$active"; then
+              candidates+=("$p")
+              queries+=("$p")
+              [[ "$p" == /usr/lib/* ]] && queries+=("${p#/usr}")
+            fi
+          done
+          [ "${#candidates[@]}" -eq 0 ] && return 0
+          if ! command -v dpkg-query >/dev/null 2>&1; then
+            printf '%s\n' "${candidates[@]}"
+            return 0
+          fi
+          local owned
+          owned=$(dpkg-query --search "${queries[@]}" 2>/dev/null | sed -n 's/^.*: \(\/.*\)$/\1/p' | sed 's|^/lib/|/usr/lib/|' | sort -u || true)
+          if [ -z "$owned" ]; then
+            printf '%s\n' "${candidates[@]}"
+          else
+            printf '%s\n' "${candidates[@]}" | grep -vxF -f <(printf '%s\n' "$owned") || true
+          fi
+        }
+
+        if command -v findmnt >/dev/null 2>&1; then
+          findmnt -rn -o TARGET |
+            awk '/^(\/snap|\/var\/snap|\/var\/lib\/snapd|\/var\/lib\/docker|\/var\/lib\/containerd)(\/|$)/ { print length, $0 }' |
+            sort -rn | cut -d' ' -f2- | xargs -r -n1 sudo umount -l || true
+        fi
+        active_snap=$(active_paths)
+        mapfile -t fast_targets < <(
+          for p in /opt/*; do
+            [ -e "$p" ] || continue
+            case "${p##*/}" in
+              runner*|actions*) continue ;;
+            esac
+            in_use_by_proc "$p" "$active_snap" && continue
+            printf '%s\n' "$p"
+          done
+          find /usr/local -mindepth 1 -maxdepth 1 ! -name bin ! -name sbin ! -name etc ! -name aws-cli 2>/dev/null || true
+          for p in "$HOME"/* "$HOME"/.*; do
+            base="${p##*/}"
+            case "$base" in
+              .|..|.nix*|.cache|.config|.ssh|.local|work|actions-runner*|runners|agents|.dotnet) continue ;;
+            esac
+            if [ -n "${GITHUB_WORKSPACE:-}" ] && [[ "${GITHUB_WORKSPACE}/" == "$p/"* ]]; then
+              continue
+            fi
+            [ -d "$p" ] && [ ! -L "$p" ] && ! in_use_by_proc "$p" "$active_snap" && printf '%s\n' "$p" || true
+          done
+          unowned_dirs /usr/share/* /usr/lib/* /var/lib/*
+          [ -e /home/linuxbrew ] && echo /home/linuxbrew || true
+        )
+        if [ "${#fast_targets[@]}" -gt 0 ]; then
+          sudo /tmp/rmz -f "${fast_targets[@]}" || true
+          sudo find /usr/local/bin -xtype l -delete 2>/dev/null || true
+        fi
+        add_expansion_disk
+
+        if command -v apt-mark >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+          if [ -f /etc/initramfs-tools/update-initramfs.conf ]; then
+            sudo sed -i 's/^update_initramfs=.*/update_initramfs=no/' /etc/initramfs-tools/update-initramfs.conf || true
+          fi
+
+          mapfile -t manual_pkgs < <(apt-mark showmanual)
+          if [ "${#manual_pkgs[@]}" -gt 0 ]; then
+            sudo apt-mark auto "${manual_pkgs[@]}" >/dev/null || true
+          fi
+
           sudo tee /etc/dpkg/dpkg.cfg.d/01_nocruft > /dev/null << 'APTCFG'
         path-exclude /usr/share/doc/*
         path-exclude /usr/share/fonts/*
@@ -95,135 +197,59 @@ runs:
         path-exclude /usr/share/man/*
         APTCFG
 
-          sudo apt-get -y remove --purge \
-            '^apache2.*' \
-            '^aspnetcore-.*' \
-            azure-cli \
-            buildah \
-            '^byobu.*' \
-            '^clang-.*' \
-            containerd.io \
-            containernetworking-plugins \
-            '^docker.*' \
-            '^dotnet-.*' \
-            firefox \
-            '^fonts-.*' \
-            fwupd \
-            '^gfortran-.*' \
-            '^google-.*' \
-            '^gradle.*' \
-            '^java.*' \
-            '^kotlin.*' \
-            kubectl \
-            '^libclang-.*' \
-            libgl1-mesa-dri \
-            '^libgirepository-.*' \
-            '^libgtk-.*' \
-            '^libllvm-.*' \
-            '^libx265-.*' \
-            '^llvm-.*' \
-            man-db \
-            '^mecab.*' \
-            mediainfo \
-            '^mercurial.*' \
-            microsoft-edge-stable \
-            '^mongodb-.*' \
-            '^mono-.*' \
-            '^mssql-.*' \
-            '^mysql-.*' \
-            '^nginx-.*' \
-            '^php.*' \
-            '^podman.*' \
-            '^powershell.*' \
-            '^postgres.*' \
-            python-babel-localedata \
-            '^python3-babel.*' \
-            '^python3-boto.*' \
-            '^ruby.*' \
-            '^r-base.*' \
-            skopeo \
-            snapd \
-            tcl \
-            tk \
-            '^tex-.*' \
-            '^vim.*'
-
-          sudo apt-get -y autoremove --purge
-          sudo apt-get -y clean
-        fi
-
-        sudo /tmp/rmz -f \
-          "${HOME}/.rustup" \
-          "${HOME}/.cargo" \
-          "${HOME}/.dotnet" \
-          "${HOME}/snap" \
-          /opt/containerd \
-          /opt/hostedtoolcache \
-          /opt/microsoft \
-          /opt/az \
-          /opt/pipx* \
-          /opt/google \
-          /opt/mssql-tools \
-          /usr/bin/kotlin* \
-          /usr/lib/heroku \
-          /usr/local \
-          /usr/share/apache-* \
-          /usr/share/az_* \
-          /usr/share/doc/* \
-          /usr/share/fonts/* \
-          /usr/share/gradle-* \
-          /usr/share/icons/* \
-          /usr/share/info/* \
-          /usr/share/kotlinc \
-          /usr/share/java \
-          /usr/share/man/* \
-          /usr/share/miniconda \
-          /usr/share/sbt \
-          /usr/share/swift \
-          /usr/share/tcltk \
-          /usr/share/texinfo \
-          /var/lib/containerd \
-          /var/lib/gems \
-          /var/lib/mysql \
-          /var/lib/ubuntu-advantage \
-          /snap \
-          /usr/lib/snapd \
-          /var/snap \
-          /var/lib/snapd \
-          /usr/bin/docker* \
-          /var/lib/docker
-
-        # Check for additional free space after purging
-        free_space=$(df -m --output=avail / | tail -n 1 | tr -d ' ')
-        echo "Free space of / after purge: ${free_space} MiB"
-
-        # Create additional disk if suitable free space exists
-        root_safe_haven=2048
-        if [ $free_space -gt $((root_safe_haven + 2048)) ]; then
-          # Calculate the size of the expansion disk, reserving the safe haven
-          disk_size=$((free_space - root_safe_haven))
-          echo "Creating expansion disk of ${disk_size} MiB in /"
-          # Create expansion disk image
-          loop_dev=$(sudo losetup --find)
-          loop_num=${loop_dev##*/loop}
-          if sudo fallocate -l ${disk_size}M "/disk${loop_num}.img"; then
-            sudo losetup ${loop_dev} "/disk${loop_num}.img"
-
-            # Add the new device to the pool
-            sudo btrfs device add --nodiscard ${loop_dev} /nix
-            echo "Added expansion disk "/disk${loop_num}.img" (${loop_dev}, ${disk_size}MB) to /nix pool"
-            # Balance the filesystem to use the new space
-            sudo btrfs balance start -dusage=50 /nix
-            sudo btrfs filesystem show
+          mapfile -t keep_pkgs < <(
+            dpkg-query -W -f='${db:Status-Status}\t${Essential}\t${Priority}\t${Section}\t${binary:Package}\n' |
+              awk -F'\t' '$1 == "installed" && ($2 == "yes" || $3 ~ /^(required|important|standard)$/ || $4 ~ /(^|\/)kernel$/) { print $5 }'
+            dpkg_owners() {
+              local paths=()
+              for f in "$@"; do
+                paths+=("$f")
+                case "$f" in
+                  /usr/bin/*|/usr/sbin/*|/usr/lib*) paths+=("${f#/usr}") ;;
+                  /bin/*|/sbin/*|/lib*) paths+=("/usr$f") ;;
+                esac
+              done
+              dpkg-query -S "${paths[@]}" 2>/dev/null | grep -v 'diversion ' | sed -n 's/: .*//p' | tr ',' '\n' | tr -d ' ' || true
+            }
+            for cmd in bash sudo curl wget git gh jq tar gzip bzip2 xz zstd unzip btrfs mkfs.btrfs losetup findmnt systemctl ssh; do
+              bin=$(command -v "$cmd" 2>/dev/null) || continue
+              dpkg_owners "$(realpath "$bin")" "$bin"
+            done
+            mapfile -t mapped_files < <(active_paths)
+            [ "${#mapped_files[@]}" -gt 0 ] && dpkg_owners "${mapped_files[@]}"
+            dpkg_owners /etc/ssl/certs /usr/share/ca-certificates
+          )
+          if [ "${#keep_pkgs[@]}" -gt 0 ]; then
+            printf '%s\n' "${keep_pkgs[@]}" | sort -u | xargs -r sudo apt-mark manual >/dev/null || true
           fi
+
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -y -q \
+            -o APT::AutoRemove::RecommendsImportant=false \
+            -o APT::AutoRemove::SuggestsImportant=false \
+            -o Dpkg::Use-Pty=0 \
+            -o DPkg::Lock::Timeout=120 \
+            -o APT::Solver=internal \
+            autoremove --purge || true
+          sudo apt-get -y clean || true
         fi
+
+        mapfile -t late_targets < <(
+          unowned_dirs /usr/share/* /usr/lib/* /var/lib/*
+          printf '%s\n' /snap /var/snap /usr/share/doc /usr/share/fonts /usr/share/icons /usr/share/info /usr/share/man /var/cache/apt/archives
+        )
+        sudo /tmp/rmz -f "${late_targets[@]}" || true
+        sudo mkdir -p /usr/share/doc /usr/share/man /var/cache/apt/archives/partial || true
+
+        add_expansion_disk
+        touch /tmp/expand_nix_volume.done
         EOF
 
         chmod +x /tmp/expand_nix_volume.sh
-        /tmp/expand_nix_volume.sh >/dev/null 2>&1 &
+        /tmp/expand_nix_volume.sh >/tmp/expand_nix_volume.log 2>&1 &
+        echo "$!" > /tmp/expand_nix_volume.pid
 
-        echo "Space reclamation running in background"
-     - uses: nixbuild/nix-quick-install-action@v36
+        echo "Space reclamation running in background (log: /tmp/expand_nix_volume.log)"
+    - uses: nixbuild/nix-quick-install-action@v36
 branding:
   icon: zap
   color: gray-dark

@@ -33,3 +33,12 @@ jobs:
         run: |
           nix --version
           nix run nixpkgs#fortune | nix run nixpkgs#cowsay
+      - name: Verify space reclamation
+        if: runner.os == 'Linux' && matrix.reclaim_space
+        run: |
+          timeout 300 tail --pid="$(cat /tmp/expand_nix_volume.pid)" -f /tmp/expand_nix_volume.log || true
+          cat /tmp/expand_nix_volume.log
+          test -f /tmp/expand_nix_volume.done
+          df -h /nix
+          avail_mib=$(df -m --output=avail /nix | tail -n 1 | tr -d ' ')
+          test "$avail_mib" -gt 20480
