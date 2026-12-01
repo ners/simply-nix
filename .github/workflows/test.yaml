@@ -16,10 +16,10 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - ubuntu-22.04
+          - ubuntu-24.04
           - ubuntu-24.04-arm
+          - ubuntu-26.04
           - macos-15
-          - macos-13
         reclaim_space:
           - true
           - false
